@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# .env 按需求纳入版本管理（含模型地址与密钥，请勿提交到公开仓库）
+
+# 运行产物与自测样例
+data/
+samples/
+
+.pytest_cache/
+.coverage
+htmlcov/
+
+.DS_Store
+.idea/
+.vscode/

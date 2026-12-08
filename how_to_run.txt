@@ -1,0 +1,152 @@
+run.sh 使用说明
+================
+
+作用
+----
+用 docker run 启动「doc2md-api」，本脚本是唯一的容器启动入口。
+脚本把镜像名、容器名、整目录挂载、端口映射、重启策略固化在一处，避免每次手敲长命令：
+不带参数启动常驻 HTTP 服务，带参数则跑一次性任务。
+
+★ 整目录挂载：整个项目挂到容器 /app，宿主机改 .env / app/*.py / scripts 后，
+  docker restart 容器即生效，不用重新 build 镜像。详见下方「挂载与配置」。
+★ 非 root 运行：容器以宿主机当前用户的 uid/gid 启动，写出的 data/ 产物
+  属主就是你本人，不用 sudo 就能改删。详见下方「非 root 与文件属主」。
+★ seccomp：常驻与一次性任务两处 docker run 均带
+  --security-opt seccomp=unconfined，用于宿主环境需要关闭 seccomp 过滤的场景
+  （例如部分宿主内核下 LibreOffice 转换 .doc 会被 seccomp 拦截）。
+  这会放宽容器与内核之间的系统调用隔离，生产环境启用前请评估风险。
+
+前置条件
+--------
+1. 已安装并可运行 docker（当前用户有权限执行 docker 命令）。
+2. 仓库根目录存在 .env（可 cp .env.example .env 后按实际环境填写）。
+3. 首次使用先构建镜像（脚本不会自动构建）：
+       docker build -t doc2md-api:latest .
+   如需换镜像名/标签，用 IMAGE 环境变量覆盖，例如 IMAGE=myimg:v2 ./run.sh
+
+常用用法（在仓库根目录执行）
+----------------------------
+1) 启动常驻 HTTP 服务（监听 .env 里的 PORT，默认 23345）：
+       ./run.sh
+   健康检查：
+       curl http://127.0.0.1:23345/api/v1/health
+  在线接口文档：
+       http://127.0.0.1:23345/docs
+   查看日志：
+       docker logs -f doc2md-api
+   停止 / 删除容器：
+       docker stop doc2md-api
+       docker rm -f doc2md-api
+   注意：同名容器已存在时脚本会报错退出，不会覆盖；重建前先删除旧容器。
+
+   改配置后让新值生效（关键）：
+       # 1. 宿主机直接编辑项目里的 .env / app/*.py / scripts/*
+       vim .env
+       # 2. 重启容器即可，不需要 docker build、不需要 docker rm
+       docker restart doc2md-api
+       # 3. 确认已生效（启动日志里会打印端口、模型、产物目录）
+       docker logs --tail 30 doc2md-api
+   原理：bind mount 让 /app 下的文件实时跟随宿主机变化；restart 会重新执行
+   CMD（python -m app 全新进程），config.py 启动时重新读取 /app/.env。
+   改 requirements.txt 例外：依赖是在 build 镜像时装进镜像层的，必须重新
+   docker build 后再重建容器。
+
+   ⚠ 从旧版升级（必须做一次）：旧容器是 root 运行且挂载/环境变量「创建时固化」，
+   要先重建、并把旧 root 生成的产物改成自己的属主：
+       docker rm -f doc2md-api
+       sudo chown -R "$(id -u):$(id -g)" data
+       ./run.sh
+   run.sh 启动前会自检：目录不可写、或 data/ 里还有 root 属主文件，都会
+   直接报错并给出修复命令，不会让容器起来后静默写失败。
+   之后改配置就只用 docker restart 了。
+
+2) 一次性任务（脚本参数原样作为容器内命令，执行完自动删除容器）：
+   跑自测（pytest）：
+       ./run.sh python -m pytest -q
+   生成自测样例（图片 / docx / doc / pdf）：
+       ./run.sh python scripts/make_samples.py
+   启动本地假模型服务（无真实模型时用来联调接口）：
+       ./run.sh python scripts/fake_vlm_server.py
+
+可覆盖的变量
+------------
+IMAGE    镜像名，默认 doc2md-api:latest
+NAME     常驻容器名，默认 doc2md-api（仅不带参数启动时有效）
+PORT     服务端口，默认取 .env 的 PORT，取不到再用 23345
+RUN_UID  容器内进程 uid，默认 $(id -u)（宿主机当前用户）
+RUN_GID  容器内进程 gid，默认 $(id -g)
+示例：IMAGE=doc2md-api:v2 NAME=doc2md-api_qa ./run.sh
+示例：PORT=24456 ./run.sh                      # 临时换端口（记得同步改 .env 的 PORT）
+示例：RUN_UID=1001 RUN_GID=1001 ./run.sh       # 部署账号与登录账号不同时显式指定
+
+注意：不要用 sudo ./run.sh —— 那样 id -u=0，容器又变回 root；
+     需要 sudo 才能操作 docker 的话，请把自己加进 docker 组，或显式给 RUN_UID。
+
+挂载与配置
+----------
+整个项目目录 -> /app （一条 -v 覆盖代码、.env、scripts、data）：
+    .env                config.py 在每次进程启动时读 /app/.env
+    app/*.py            改 .py 后需 restart（Python 模块已加载进内存）
+    scripts/            一次性任务用的脚本，容器内实时跟随宿主机
+    data/               产物目录（原始文件 / markdown / 抽出的图片），容器写入，
+                        宿主机直接可见；目录不存在时由 run.sh 与代码自建
+    产物目录由 .env 的 WORK_DIR 决定（默认 ./data -> 容器内 /app/data），
+    位于挂载目录之内，因此不需要再单独 -v 一个产物卷。
+
+为什么不用 --env-file .env：
+    --env-file 是 docker run 客户端在「创建容器」时把文件内容固化进容器环境变量，
+    docker restart 不会重新解析；而它的优先级又高于 config.py 读 .env
+    （显式环境变量 > .env > 内置默认值），结果就是改了 .env、restart 后仍是旧值。
+    去掉后由 config.py 每次启动读挂载进来的 /app/.env，restart 才会真正生效。
+    想临时覆盖某个值仍可用 docker run -e KEY=VALUE，但同样只在创建时生效。
+
+优先级不变：显式 export / docker -e > /app/.env > config.py 内置默认值。
+因此 Dockerfile 刻意不写死 WORK_DIR / HOST / PORT 这类业务配置，避免被环境变量固化。
+
+端口与入口
+----------
+- 容器内监听端口由 config.py 读 /app/.env 的 PORT 决定（默认 23345）；
+- run.sh 用 -p "${PORT}:${PORT}" 映射到宿主机同号端口，两者始终一致；
+- 容器入口是 CMD ["python","-m","app"]，会读取 .env 的 HOST/PORT 后由 uvicorn 起服务，
+  因此改 .env 的 PORT、restart 容器 + 一条 -p 映射即可换端口（run.sh 已从 .env 读取）。
+
+模型地址在宿主机上的情况
+------------------------
+.env 的 LLM_BASE_URL 默认是外部地址（http://134.84.255.13:23471/v1/chat/completions），
+容器可直接访问。若你的多模态模型其实跑在「宿主机本地」（如 127.0.0.1:11434 的
+vLLM/Ollama），容器内 127.0.0.1 指向的是容器自身、连不到宿主机，需要二选一：
+    · 把 .env 的 LLM_BASE_URL 改成 http://host.docker.internal:<端口>/v1/... ，并给
+      run.sh 的 docker run 追加 --add-host=host.docker.internal:host-gateway；
+    · 或让容器走宿主网络：把 run.sh 里的 -p 换成 --network host（此时无需端口映射）。
+
+非 root 与文件属主
+------------------
+run.sh 给两个 docker run 都加了 --user "$(id -u):$(id -g)"：
+    · Dockerfile 里 USER 1000:1000 是镜像默认（直接 docker run 也不是 root）
+    · run.sh 用宿主机真实 uid/gid 覆盖，bind mount 按数字 uid 判权，
+      容器写出的 data/ 产物属主 = 宿主机当前用户，改删都不用 sudo
+    · 两处（常驻 / 一次性任务）用同一个 uid，产出物属主一致
+    · 同时传 -e HOME=/tmp：数字 uid 在容器内没有 passwd 条目，避免 LibreOffice
+      等想写 ~/.config 时失败；不影响 config.py 读 /app/.env
+
+启动前自检：项目根、data 必须可写；若 data 里还有旧版 root 属主的文件，
+会报错并提示 sudo chown -R <uid>:<gid> data。
+
+边界（docker 的固有约束，不是配置能绕过的）：
+    · 项目目录属主必须是你（或至少给写权限），否则非 root 容器也写不进去：
+          sudo chown -R "$(id -u):$(id -g)" .
+    · 默认 umask 022 -> 新文件 644 / 目录 755：同机其他用户可读但不可写。
+      若要「任意系统用户都能改」，需在宿主机目录上配默认 ACL（容器单方面给不了）：
+          sudo setfacl -R -d -m o::rwx data
+          sudo chmod -R g+s data
+      （或把需要协作的账号加进同一组，并用 umask 002 启动）
+    · 用 --user 时容器进程不再是 root，因此不能改镜像内系统文件、不能装包；
+      本项目只写 /app/data，不受影响。
+
+不使用容器时的等价命令
+----------------------
+python -m app                                   # 等价于 ./run.sh（读 .env 的 HOST/PORT 起服务）
+uvicorn app.main:app --host 0.0.0.0 --port 23345
+python -m pytest -q                             # 等价于 ./run.sh python -m pytest -q
+
+更多说明见 README.md。
