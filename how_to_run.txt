@@ -20,9 +20,13 @@ run.sh 使用说明
 --------
 1. 已安装并可运行 docker（当前用户有权限执行 docker 命令）。
 2. 仓库根目录存在 .env（可 cp .env.example .env 后按实际环境填写）。
-3. 首次使用先构建镜像（脚本不会自动构建）：
-       docker build -t doc2md-api:latest .
+3. 准备镜像（二选一；脚本只检查镜像是否存在，不会自动 build、也不会自动 load 镜像包）：
+   a) 手动加载离线镜像包（推荐，无需联网 build）：
+          docker load -i doc2md-api-image.tar
+   b) 从源码构建：
+          docker build -t doc2md-api:latest .
    如需换镜像名/标签，用 IMAGE 环境变量覆盖，例如 IMAGE=myimg:v2 ./run.sh
+   注意：离线包必须由你手动 docker load，run.sh 不会再替你加载。
 
 常用用法（在仓库根目录执行）
 ----------------------------

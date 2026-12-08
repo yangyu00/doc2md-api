@@ -35,8 +35,14 @@ if [ ! -f .env ]; then
   echo "缺少 .env，请先执行：cp .env.example .env 并按实际环境填写" >&2
   exit 1
 fi
+# 镜像由使用者自行准备，本脚本只做「存在性检查」，不做自动 build、也不自动 load 镜像包。
+# 事前手动准备（二选一）：
+#   a) 加载离线镜像包：docker load -i doc2md-api-image.tar
+#   b) 从源码构建：    docker build -t doc2md-api:latest .
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  echo "镜像 $IMAGE 不存在，请先执行：docker build -t $IMAGE ." >&2
+  echo "镜像 $IMAGE 不存在。请先手动准备镜像（二选一）：" >&2
+  echo "  a) 加载离线镜像包：docker load -i doc2md-api-image.tar" >&2
+  echo "  b) 从源码构建：    docker build -t $IMAGE ." >&2
   exit 1
 fi
 

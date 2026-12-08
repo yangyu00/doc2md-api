@@ -77,14 +77,15 @@ curl http://127.0.0.1:23345/api/v1/health
 
 ### 用 Docker 跑
 
-首次先构建镜像，之后统一用 `run.sh` 启动：
+镜像有两种来源：手动加载离线镜像包（`.tar`，未压缩），或从源码构建；之后统一用 `run.sh` 启动。`run.sh` 只检查镜像是否存在，不会自动 build、也不会自动 load。
 
 ```bash
-docker build -t doc2md-api:latest .
+docker load -i doc2md-api-image.tar      # 方式 a：离线镜像包（无需联网 build）
+# docker build -t doc2md-api:latest .    # 方式 b：从源码构建
 ./run.sh
 ```
 
-`run.sh` 用 `docker run` 起容器（非 root 运行、整目录挂载、端口取 `.env`），完整说明见 `how_to_run.txt`。镜像内已装 LibreOffice（处理 `.doc`）与 Noto CJK 字体（中文不出方框）。
+`run.sh` 用 `docker run` 起容器（非 root 运行、整目录挂载、端口取 `.env`）。完整说明见 `how_to_run.txt`。镜像内已装 LibreOffice（处理 `.doc`）与 Noto CJK 字体（中文不出方框）。
 
 ## 接口
 
