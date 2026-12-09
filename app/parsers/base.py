@@ -115,8 +115,7 @@ class ArtifactStore:
 class _RequestLogger(logging.LoggerAdapter):
     """固定 logger 名，用 adapter 把 request_id 加进每条日志。
 
-    之前按 request_id 取 logger，高并发下 logging 注册表只增不减；现在底层
-    logger 恒为 ``app.parsers``，request_id 只出现在消息前缀里。
+    底层 logger 恒为 ``app.parsers``，request_id 只出现在消息前缀里。
     """
 
     def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:

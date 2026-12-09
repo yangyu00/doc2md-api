@@ -80,7 +80,7 @@ class Settings(BaseSettings):
 
     # ---------- 产物与清理 ----------
     keep_artifacts: bool = True
-    # 产物保留小时数：超过后由后台任务自动删除；0 表示转换完成后立即删除
+    # 产物保留小时数：超过后由后台任务自动删除；0 表示后台每次扫描都把已有请求目录判为过期
     artifact_ttl_hours: float = 24.0
     # 后台清理扫描间隔（秒）；<=0 表示不启动定时清理
     cleanup_interval_seconds: float = 300.0

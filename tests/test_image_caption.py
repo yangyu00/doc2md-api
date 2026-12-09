@@ -149,8 +149,8 @@ def test_duplicate_image_calls_model_once(tmp_path: Path, samples: dict[str, Pat
         response = _post(client, samples["docx_two"])
 
     body = response.json()
-    assert body["meta"]["images"] == 2  # 两张都落盘
-    assert body["meta"]["described_images"] == 2  # 两张都拿到了说明
+    assert body["meta"]["images"] == 2
+    assert body["meta"]["described_images"] == 2
     assert len(vision.calls) == 1  # 但模型只被调用一次（内容相同）
 
 

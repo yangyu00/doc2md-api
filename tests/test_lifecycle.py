@@ -7,7 +7,7 @@
 - 不支持的类型校验通过前不产生任何磁盘写入；
 - format=markdown 跳过 output.md；
 - KEEP_ARTIFACTS=false 时 assets[].url 置空；
-- logger 固定名（不再按 request_id 累积）；
+- logger 固定名；
 - 端到端耗时 total_ms。
 """
 
@@ -220,7 +220,7 @@ def test_unsupported_type_does_not_touch_disk(tmp_path: Path) -> None:
 
 
 def test_sniff_from_bytes_matches_path_sniff(tmp_path: Path) -> None:
-    """落盘前用字节嗅探，结论应与原来的按路径嗅探一致。"""
+    """落盘前用字节嗅探，结论应与按路径嗅探一致。"""
     from app.core.filetypes import sniff_extension, sniff_extension_bytes
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 32

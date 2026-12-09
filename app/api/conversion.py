@@ -1,7 +1,7 @@
 """一次转换的完整编排：校验 → 落盘 → 分派解析器 → 写产物 → 组装响应。
 
 路由层只负责解析 HTTP 参数，生命周期（超时、清理、取消信号、在途槽位）全部
-收在这里，便于单独测试，也避免一个 500 多行的 ``v1.py`` 既管路由又管编排。
+收在这里，便于单独测试。
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def check_upload_size(upload: UploadFile, settings: Settings) -> None:
     """在把整个文件读成 bytes 之前，用 multipart 解析出的 size 精确拒绝超限文件。
 
     ``UploadFile.size`` 由 Starlette 解析 multipart 时给出；某些版本没有该
-    属性时退回 ``_convert`` 里基于 raw 的兜底校验。
+    属性时退回 ``convert`` 里基于 raw 的兜底校验。
     """
     size = getattr(upload, "size", None)
     if size is None:

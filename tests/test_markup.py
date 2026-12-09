@@ -1,6 +1,4 @@
 """解析保真度测试：HTML 结构化转换 + docx 合并单元格去重留白。
-
-双栏 PDF 排序不在本轮范围内（按约定不做）。
 """
 
 from __future__ import annotations
@@ -74,7 +72,7 @@ def test_html_keeps_links_images_tables_and_code() -> None:
 
 
 def test_html_regex_fallback_still_works(monkeypatch) -> None:
-    """老环境没装 markdownify 时降级路径不能崩，且仍能剥掉脚本。"""
+    """未安装 markdownify 时降级路径不能崩，且仍能剥掉脚本。"""
     monkeypatch.setattr(text_module, "_MARKDOWNIFY_AVAILABLE", False)
     markdown = html_to_markdown("<script>x()</script><h2>标题</h2><p>正文</p>")
 
@@ -118,7 +116,7 @@ def test_merged_cells_are_not_duplicated() -> None:
     document = Document(io.BytesIO(_merged_table_docx()))
     table = document.tables[0]
 
-    # 先确认样例真的产生了合并：旧路径会把同一内容重复映射多次
+    # 先确认样例真的产生了合并
     old_rows = [[cell.text for cell in row.cells] for row in table.rows]
     old_hits = sum("跨三列表头" in cell for row in old_rows for cell in row)
     assert old_hits == 3, "测试样例应包含横向合并，否则覆盖不到目标逻辑"
@@ -135,7 +133,7 @@ def test_merged_cells_are_not_duplicated() -> None:
 
 
 def test_plain_table_output_unchanged() -> None:
-    """无合并的普通表格，渲染结果应与旧实现逐字一致。"""
+    """无合并的普通表格的渲染结果。"""
     from docx import Document
 
     document = Document()
