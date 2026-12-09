@@ -8,17 +8,21 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 from app.core.exceptions import DependencyMissing, ParseFailed
+from app.core.filetypes import DOCX_EXTENSIONS
+from app.core.offload import check_cancelled, run_cpu
 from app.parsers.base import AssetRef, BaseParser, ParseContext, ParseResult, SourceFile
 from app.parsers.embedded_images import SlotRegistry, render_slots
+from app.utils.markdown import clean_cell, rows_to_markdown
 
 try:  # pragma: no cover - 依赖缺失时才走到 except
     from docx import Document
     from docx.document import Document as DocumentObject
     from docx.oxml.ns import qn
-    from docx.table import Table
+    from docx.table import Table, _Cell
     from docx.text.paragraph import Paragraph
     from docx.text.run import Run
 
@@ -27,6 +31,7 @@ except ImportError:  # pragma: no cover
     _DOCX_AVAILABLE = False
     DocumentObject = object  # type: ignore[assignment,misc]
     Table = object  # type: ignore[assignment,misc]
+    _Cell = object  # type: ignore[assignment,misc]
     Paragraph = object  # type: ignore[assignment,misc]
     Run = object  # type: ignore[assignment,misc]
 
@@ -67,16 +72,15 @@ def _open_document(path) -> Any:
         raise DependencyMissing("未安装 python-docx，无法解析 docx 文件")
     try:
         return Document(str(path))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ParseFailed(f"无法打开 docx 文件：{exc}") from exc
 
 
 def iter_block_items(parent: Any) -> Iterator[Any]:
     """按文档流顺序产出 Paragraph 与 Table，保证段落和表格的先后关系不被打乱。"""
-    if isinstance(parent, DocumentObject):
-        parent_element = parent.element.body
-    else:
-        parent_element = parent._tc
+    parent_element = (
+        parent.element.body if isinstance(parent, DocumentObject) else parent._tc
+    )
 
     for child in parent_element.iterchildren():
         if child.tag == qn("w:p"):
@@ -179,34 +183,60 @@ def paragraph_markdown(paragraph: Any) -> str:
     return text.strip()
 
 
-def clean_cell(text: str) -> str:
-    flat = " ".join((text or "").split())
-    return flat.replace("|", "\\|")
+def _table_grid_rows(table: Any) -> list[list[str]]:
+    """按 OOXML 逻辑网格读表格，正确处理 gridSpan / vMerge 合并单元格。
 
+    ``row.cells`` 会把同一个合并单元格映射到多个网格位置，直接取 ``.text``
+    会让内容重复出现、列数也错位。改为遍历底层 ``w:tr / w:tc``：
 
-def rows_to_markdown(rows: list[list[str]]) -> str:
-    """把二维单元格数据渲染成标准 Markdown 表格。"""
-    if not rows:
-        return ""
+    - ``w:gridSpan``（横向合并）：内容写第一格，其余 span-1 格留空；
+    - ``w:vMerge``（纵向合并）：仅 ``val="restart"`` 的起始格保留内容，
+      continue 格留空。
+
+    纯 Markdown 表格无法表达 colspan / rowspan，因此采用「去重留白」口径：
+    合并区域内容只出现一次，网格列数保持对齐，不引入内嵌 HTML。
+    """
+    rows: list[list[str]] = []
+    for tr in table._tbl.findall(qn("w:tr")):
+        row: list[str] = []
+        for tc in tr.findall(qn("w:tc")):
+            properties = tc.find(qn("w:tcPr"))
+            span = 1
+            vertical: str | None = None
+            if properties is not None:
+                grid_span = properties.find(qn("w:gridSpan"))
+                if grid_span is not None:
+                    try:
+                        span = max(1, int(grid_span.get(qn("w:val")) or 1))
+                    except (TypeError, ValueError):
+                        span = 1
+                v_merge = properties.find(qn("w:vMerge"))
+                if v_merge is not None:
+                    # 规范：val="restart" 为合并起点，缺省 val 为 continue
+                    vertical = v_merge.get(qn("w:val")) or "continue"
+
+            if vertical == "continue":
+                text = ""
+            else:
+                try:
+                    text = _Cell(tc, table).text
+                except Exception:  # noqa: BLE001 - 异常结构退化到直接读文本节点
+                    text = "".join(node.text or "" for node in tc.iter(qn("w:t")))
+
+            row.append(text)
+            row.extend([""] * (span - 1))
+        rows.append(row)
+
     width = max((len(row) for row in rows), default=0)
-    if width == 0:
-        return ""
-    padded = [list(row) + [""] * (width - len(row)) for row in rows]
-    if not any(any(cell.strip() for cell in row) for row in padded):
-        return ""
-
-    lines = [
-        "| " + " | ".join(padded[0]) + " |",
-        "| " + " | ".join(["---"] * width) + " |",
-    ]
-    for row in padded[1:]:
-        lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
+    return [row + [""] * (width - len(row)) for row in rows]
 
 
 def table_to_markdown(table: Any) -> str:
-    rows = [[clean_cell(cell.text) for cell in row.cells] for row in table.rows]
-    return rows_to_markdown(rows)
+    try:
+        cells = _table_grid_rows(table)
+    except Exception:  # noqa: BLE001 - 异常表格结构回退到旧行为，不中断整篇解析
+        cells = [[cell.text for cell in row.cells] for row in table.rows]
+    return rows_to_markdown([[clean_cell(cell) for cell in row] for row in cells])
 
 
 def iter_image_refs(paragraph: Any) -> Iterator[tuple[str, bytes, str]]:
@@ -247,31 +277,76 @@ def iter_image_refs(paragraph: Any) -> Iterator[tuple[str, bytes, str]]:
         yield rid, blob, content_type
 
 
+def _paragraph_to_markdown(
+    ctx: ParseContext, paragraph: Any, registry: SlotRegistry
+) -> str:
+    """段落转 Markdown；遇到内嵌图片只登记占位符，说明留到解析结束后统一生成。"""
+    text = paragraph_markdown(paragraph)
+    image_tokens: list[str] = []
+
+    if ctx.settings.docx_extract_images:
+        for _rid, blob, content_type in iter_image_refs(paragraph):
+            suffix = _IMAGE_SUFFIX.get(content_type.lower(), ".png")
+            mime = content_type if content_type else "image/png"
+            asset = ctx.store.save_asset(blob, suffix, mime, stem="docx-image")
+            image_tokens.append(registry.register(asset, blob, mime))
+
+    if not text and not image_tokens:
+        return ""
+
+    level = heading_level(paragraph)
+    if level and text:
+        # 标题段一般不挂图；若确实有，放在标题下方，避免破坏层级结构
+        head = f"{'#' * level} {text}"
+        return "\n\n".join([head, *image_tokens]) if image_tokens else head
+
+    marker = list_marker(paragraph)
+    if marker and text:
+        rest = "\n\n".join(image_tokens)
+        return f"{marker} {text}" + (f"\n\n{rest}" if rest else "")
+
+    return "\n\n".join(([text] if text else []) + image_tokens)
+
+
+def _parse_document_sync(
+    ctx: ParseContext, path: Any, registry: SlotRegistry
+) -> tuple[list[str], dict[str, Any]]:
+    """同步 CPU 密集段：打开文档、按流还原段落/表格、抽出内嵌图片并落盘。
+
+    python-docx 的 Document 只在这一个工作线程里创建和遍历，不跨线程共享。
+    """
+    check_cancelled()
+    document = _open_document(path)
+
+    lines: list[str] = []
+    meta: dict[str, Any] = {"paragraphs": 0, "tables": 0, "images": 0}
+
+    for block in iter_block_items(document):
+        check_cancelled()
+        if isinstance(block, Paragraph):
+            markdown = _paragraph_to_markdown(ctx, block, registry)
+            meta["paragraphs"] += 1
+        elif isinstance(block, Table):
+            markdown = table_to_markdown(block)
+            meta["tables"] += 1
+        else:  # pragma: no cover - 理论上不会出现
+            continue
+
+        if markdown.strip():
+            lines.append(markdown.strip())
+
+    return lines, meta
+
+
 class DocxParser(BaseParser):
     name = "docx"
-    extensions = {".docx", ".docm"}
+    extensions = DOCX_EXTENSIONS
     description = "Word 文档本地解析：标题层级、列表、表格、插图、正文样式"
 
     async def parse(self, ctx: ParseContext, source: SourceFile) -> ParseResult:
-        document = _open_document(source.path)
-
-        lines: list[str] = []
         registry = SlotRegistry()
         warnings: list[str] = []
-        meta: dict[str, Any] = {"paragraphs": 0, "tables": 0, "images": 0}
-
-        for block in iter_block_items(document):
-            if isinstance(block, Paragraph):
-                markdown = self._paragraph_to_markdown(ctx, block, registry)
-                meta["paragraphs"] += 1
-            elif isinstance(block, Table):
-                markdown = table_to_markdown(block)
-                meta["tables"] += 1
-            else:  # pragma: no cover - 理论上不会出现
-                continue
-
-            if markdown.strip():
-                lines.append(markdown.strip())
+        lines, meta = await run_cpu(_parse_document_sync, ctx, source.path, registry)
 
         if not lines:
             warnings.append("文档中没有可提取的文本内容")
@@ -293,32 +368,3 @@ class DocxParser(BaseParser):
             meta=meta,
         )
 
-    def _paragraph_to_markdown(
-        self, ctx: ParseContext, paragraph: Any, registry: SlotRegistry
-    ) -> str:
-        """段落转 Markdown；遇到内嵌图片只登记占位符，说明留到解析结束后统一生成。"""
-        text = paragraph_markdown(paragraph)
-        image_tokens: list[str] = []
-
-        if ctx.settings.docx_extract_images:
-            for _rid, blob, content_type in iter_image_refs(paragraph):
-                suffix = _IMAGE_SUFFIX.get(content_type.lower(), ".png")
-                mime = content_type if content_type else "image/png"
-                asset = ctx.store.save_asset(blob, suffix, mime, stem="docx-image")
-                image_tokens.append(registry.register(asset, blob, mime))
-
-        if not text and not image_tokens:
-            return ""
-
-        level = heading_level(paragraph)
-        if level and text:
-            # 标题段一般不挂图；若确实有，放在标题下方，避免破坏层级结构
-            head = f"{'#' * level} {text}"
-            return "\n\n".join([head] + image_tokens) if image_tokens else head
-
-        marker = list_marker(paragraph)
-        if marker and text:
-            rest = "\n\n".join(image_tokens)
-            return f"{marker} {text}" + (f"\n\n{rest}" if rest else "")
-
-        return "\n\n".join(([text] if text else []) + image_tokens)

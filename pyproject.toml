@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = ["samples", "data", ".pytest_cache", ".ruff_cache"]
+
+[tool.ruff.lint]
+# 只启用「能发现真实问题 / 统一风格」的规则；中文文案与 FastAPI 惯例见下方 ignore。
+select = ["E4", "E7", "E9", "F", "I", "W", "B", "BLE", "C4", "PIE", "SIM", "UP", "RUF"]
+ignore = [
+    "B008",   # FastAPI 依赖注入惯例：File(...) / Query(...) 写在参数默认值里
+    "RUF001", # 项目文档、日志与错误文案大量使用中文全角标点，属正常书写
+    "RUF002",
+    "RUF003",
+    "UP041",  # 保留 asyncio.TimeoutError 显式写法，语义比内置别名更清楚
+]

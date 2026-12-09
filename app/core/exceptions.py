@@ -69,6 +69,13 @@ class ConversionTimeout(Doc2MdError):
     code = "conversion_timeout"
 
 
+class TooManyRequests(Doc2MdError):
+    """在途转换数已达上限，排队等待超时。"""
+
+    status_code = 429
+    code = "too_many_requests"
+
+
 class DependencyMissing(Doc2MdError):
     """运行环境缺少必要依赖（如 LibreOffice）。"""
 

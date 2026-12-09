@@ -8,25 +8,24 @@
 
 from __future__ import annotations
 
+import io
 import zipfile
 from pathlib import Path
 
 # ---------------------------------------------------------------- 扩展名集合
+# 这里是唯一真相源：各解析器的 ClassVar.extensions 直接引用这些 frozenset，
+# 支持清单再由 ParserRegistry 从解析器实例派生，避免两处各维护一份。
 
-IMAGE_EXTENSIONS = {
+IMAGE_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".avif",
-}
-DOCX_EXTENSIONS = {".docx", ".docm"}
-DOC_EXTENSIONS = {".doc", ".rtf", ".odt", ".wps"}
-PDF_EXTENSIONS = {".pdf"}
-TEXT_EXTENSIONS = {
+})
+DOCX_EXTENSIONS = frozenset({".docx", ".docm"})
+DOC_EXTENSIONS = frozenset({".doc", ".rtf", ".odt", ".wps"})
+PDF_EXTENSIONS = frozenset({".pdf"})
+TEXT_EXTENSIONS = frozenset({
     ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".log", ".yaml", ".yml",
     ".html", ".htm", ".xml",
-}
-
-ALL_EXTENSIONS = (
-    IMAGE_EXTENSIONS | DOCX_EXTENSIONS | DOC_EXTENSIONS | PDF_EXTENSIONS | TEXT_EXTENSIONS
-)
+})
 
 # ---------------------------------------------------------------- MIME 映射
 
@@ -109,14 +108,11 @@ def normalize_extension(filename: str | None, content_type: str | None = None) -
     return ""
 
 
-def sniff_extension(path: Path) -> str | None:
-    """按文件头魔数识别真实类型；无法识别时返回 None。"""
-    try:
-        with path.open("rb") as handle:
-            head = handle.read(512)
-    except OSError:
-        return None
+_ZIP_MARKER = "__zip_container__"
 
+
+def _sniff_magic(head: bytes) -> str | None:
+    """只按前 512 字节判魔数；ZIP 容器返回标记，交给调用方继续看目录。"""
     if not head:
         return None
 
@@ -132,16 +128,22 @@ def sniff_extension(path: Path) -> str | None:
         return ".webp"
     if head.startswith(b"BM"):
         return ".bmp"
-    if head.startswith(b"II*\x00") or head.startswith(b"MM\x00*"):
+    if head.startswith((b"II*\x00", b"MM\x00*")):
         return ".tiff"
     if head.startswith(b"{\\rtf"):
         return ".rtf"
     # OLE2 复合文档：老式 .doc / .xls / .ppt 都在这个容器里
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
         return ".doc"
-    # ZIP 容器：需要看内部目录结构区分 OOXML 类型
     if head.startswith(b"PK\x03\x04"):
-        return _sniff_ooxml(path)
+        return _ZIP_MARKER
+    return None
+
+
+def _match_ooxml(names: list[str]) -> str | None:
+    for marker, extension in _OOXML_MARKERS.items():
+        if any(name.startswith(marker) for name in names):
+            return extension
     return None
 
 
@@ -151,20 +153,35 @@ def _sniff_ooxml(path: Path) -> str | None:
             names = archive.namelist()
     except (zipfile.BadZipFile, OSError):
         return None
+    return _match_ooxml(names)
 
-    for marker, extension in _OOXML_MARKERS.items():
-        if any(name.startswith(marker) for name in names):
-            return extension
-    return None
+
+def _sniff_ooxml_bytes(data: bytes) -> str | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = archive.namelist()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    return _match_ooxml(names)
+
+
+def sniff_extension(path: Path) -> str | None:
+    """按文件头魔数识别真实类型；无法识别时返回 None。"""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(512)
+    except OSError:
+        return None
+
+    result = _sniff_magic(head)
+    return _sniff_ooxml(path) if result == _ZIP_MARKER else result
+
+
+def sniff_extension_bytes(data: bytes) -> str | None:
+    """直接从上传字节嗅探类型，让「先判类型、再落盘」成为可能。"""
+    result = _sniff_magic(data[:512])
+    return _sniff_ooxml_bytes(data) if result == _ZIP_MARKER else result
 
 
 def mime_for_extension(extension: str) -> str:
     return EXTENSION_MIME.get(extension.lower(), "application/octet-stream")
-
-
-def is_supported(extension: str) -> bool:
-    return extension.lower() in ALL_EXTENSIONS
-
-
-def supported_extension_list() -> list[str]:
-    return sorted(ALL_EXTENSIONS)

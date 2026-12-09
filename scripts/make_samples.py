@@ -27,6 +27,18 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
+def _fitz():
+    """延迟导入 PyMuPDF：优先新包名，老版本回退到 fitz shim。"""
+    try:
+        import pymupdf
+
+        return pymupdf
+    except ImportError:  # pragma: no cover
+        import fitz
+
+        return fitz
+
+
 def make_image(path: Path) -> None:
     width, height = 900, 640
     image = Image.new("RGB", (width, height), "white")
@@ -109,7 +121,7 @@ def make_docx(path: Path, image_path: Path) -> None:
 
 
 def make_text_pdf(path: Path) -> None:
-    import fitz
+    fitz = _fitz()
 
     document = fitz.open()
     page = document.new_page()
@@ -136,7 +148,7 @@ def make_text_pdf(path: Path) -> None:
 
 def make_text_pdf_with_image(path: Path, image_path: Path) -> None:
     """文本型 PDF + 一张内嵌位图，用于验证内嵌图片的说明生成。"""
-    import fitz
+    fitz = _fitz()
 
     document = fitz.open()
     page = document.new_page()
@@ -162,7 +174,7 @@ def make_text_pdf_with_image(path: Path, image_path: Path) -> None:
 
 
 def make_scanned_pdf(path: Path, image_path: Path) -> None:
-    import fitz
+    fitz = _fitz()
 
     document = fitz.open()
     page = document.new_page(width=595, height=842)

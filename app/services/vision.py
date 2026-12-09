@@ -19,6 +19,7 @@ from typing import Any
 from app.config import Settings
 from app.core.exceptions import DependencyMissing, Doc2MdError, UpstreamModelError
 from app.core.logging import get_logger
+from app.core.offload import check_cancelled, run_cpu
 
 logger = get_logger(__name__)
 
@@ -45,6 +46,20 @@ class ImagePayload:
         return len(self.data)
 
 
+def _build_messages(image: ImagePayload, prompt: str) -> list[dict[str, Any]]:
+    """构造请求体；图片转 data URI 的 base64 编码放到工作线程，避免阻塞事件循环。"""
+    check_cancelled()
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image.data_uri}},
+            ],
+        }
+    ]
+
+
 class VisionClient(ABC):
     """视觉模型客户端接口。"""
 
@@ -60,6 +75,9 @@ class VisionClient(ABC):
         max_tokens: int | None = None,
     ) -> str:
         """把一张图按提示词转成 Markdown 文本。"""
+
+    async def aclose(self) -> None:  # noqa: B027 - 刻意提供空的默认实现，子类按需覆盖
+        """释放底层资源；默认无操作，便于测试里的假客户端直接继承。"""
 
 
 class OpenAIVisionClient(VisionClient):
@@ -83,6 +101,9 @@ class OpenAIVisionClient(VisionClient):
         )
         self._semaphore = asyncio.Semaphore(max(1, settings.llm_concurrency))
 
+    async def aclose(self) -> None:
+        await self._client.close()
+
     async def image_to_markdown(
         self,
         image: ImagePayload,
@@ -90,15 +111,7 @@ class OpenAIVisionClient(VisionClient):
         *,
         max_tokens: int | None = None,
     ) -> str:
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": image.data_uri}},
-                ],
-            }
-        ]
+        messages = await run_cpu(_build_messages, image, prompt)
         attempts = max(1, self._settings.llm_max_retries + 1)
         last_error: BaseException | None = None
 
@@ -137,10 +150,6 @@ class MockVisionClient(VisionClient):
 
     name = "mock"
     model = "mock-vision"
-
-    def __init__(self, settings: Settings | None = None) -> None:
-        if settings is not None:
-            self.model = "mock-vision"
 
     async def image_to_markdown(
         self,
@@ -189,7 +198,7 @@ def build_vision_client(settings: Settings) -> VisionClient:
     provider = (settings.llm_provider or "openai").lower()
     if provider in {"mock", "dummy", "null", "off"}:
         logger.warning("LLM_PROVIDER=%s，使用 mock 视觉模型（仅用于链路自测）", provider)
-        return MockVisionClient(settings)
+        return MockVisionClient()
     logger.info(
         "视觉模型已就绪：base_url=%s model=%s concurrency=%s",
         settings.llm_base_url,

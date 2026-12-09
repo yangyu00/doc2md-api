@@ -3,47 +3,20 @@
 from __future__ import annotations
 
 import os
-import sys
 import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
-
-os.environ["LLM_PROVIDER"] = "mock"
-
-from app.config import get_settings, reset_settings_cache  # noqa: E402
-from app.main import create_app  # noqa: E402
-from app.services.cleanup import cleanup_expired, remove_request_dir  # noqa: E402
-
-SAMPLES_DIR = PROJECT_ROOT / "samples"
-
-
-def _ensure_samples() -> None:
-    required = ["sample_image.png"]
-    if all((SAMPLES_DIR / name).exists() for name in required):
-        return
-    import make_samples  # type: ignore[import-not-found]
-
-    make_samples.main()
+from app.services.cleanup import cleanup_expired, remove_request_dir
+from tests.support import SAMPLES_DIR, ensure_samples, make_app
 
 
 @pytest.fixture()
 def client(tmp_path: Path):
-    _ensure_samples()
-    reset_settings_cache()
-    settings = get_settings().model_copy(
-        update={
-            "work_dir": tmp_path,
-            "llm_provider": "mock",
-            "cleanup_interval_seconds": 0,  # 测试里关闭后台协程
-        }
-    )
-    app = create_app(settings)
+    ensure_samples("sample_image.png")
+    app, settings = make_app(tmp_path)
     with TestClient(app, raise_server_exceptions=False) as test_client:
         yield test_client, settings
 
@@ -123,17 +96,8 @@ def test_delete_artifact_rejects_bad_id(client) -> None:
 
 
 def test_keep_artifacts_false_deletes_immediately(tmp_path: Path) -> None:
-    _ensure_samples()
-    reset_settings_cache()
-    settings = get_settings().model_copy(
-        update={
-            "work_dir": tmp_path,
-            "llm_provider": "mock",
-            "keep_artifacts": False,
-            "cleanup_interval_seconds": 0,
-        }
-    )
-    app = create_app(settings)
+    ensure_samples("sample_image.png")
+    app, settings = make_app(tmp_path, keep_artifacts=False)
     with TestClient(app, raise_server_exceptions=False) as test_client:
         response = _post_image(test_client)
 

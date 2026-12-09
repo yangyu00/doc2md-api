@@ -4,30 +4,37 @@
 - 能提出足够文本的页 → 本地按字号/加粗推断标题层级，表格用 PyMuPDF 的表格识别还原；
   页内内嵌位图抽取后调用视觉模型生成说明；
 - 几乎提不出文本的页（扫描件、图片型 PDF）→ 整页渲染成 PNG 交给多模态模型 OCR。
+
+打开文档、逐页取文本、表格识别、位图抽取都是 CPU 重活，统一在工作线程里完成；
+扫描页整页渲染按「波」进行，每波最多 min(LLM_CONCURRENCY, PDF_OCR_WAVE_SIZE) 页，
+渲染 → 送模型 → 释放 PNG 后再进入下一波，内存峰值与总页数无关。
+模型调用与图注生成仍留在事件循环里并发执行。
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from statistics import median
 from typing import Any
 
 from app.core.exceptions import DependencyMissing, ParseFailed
-from app.core.filetypes import mime_for_extension
+from app.core.filetypes import PDF_EXTENSIONS, mime_for_extension
+from app.core.offload import check_cancelled, run_cpu
 from app.parsers.base import BaseParser, ParseContext, ParseResult, SourceFile
-from app.parsers.docx import clean_cell, rows_to_markdown
 from app.parsers.embedded_images import SlotRegistry, render_slots
 from app.services.prompts import PDF_PAGE_OCR_PROMPT_TEMPLATE
 from app.services.vision import ImagePayload
+from app.utils.markdown import clean_cell, rows_to_markdown
 
 # 小于该字节数的位图多半是图标、分隔线或装饰，不作为插图处理
 _MIN_IMAGE_BYTES = 2048
 
-try:  # pragma: no cover
-    import fitz  # PyMuPDF
-except ImportError:  # pragma: no cover
+try:  # pragma: no cover - 新版 PyMuPDF 的正式包名，避免 fitz shim 的弃用告警
+    import pymupdf as fitz  # type: ignore[no-redef]
+except ImportError:  # pragma: no cover - 老版本回退
     try:
-        import pymupdf as fitz  # type: ignore[no-redef]
+        import fitz  # type: ignore[no-redef]
     except ImportError:
         fitz = None  # type: ignore[assignment]
 
@@ -52,9 +59,54 @@ def _rect_center_inside(container: Any, rect: Any) -> bool:
     return bool(container.contains(center))
 
 
+@dataclass
+class _PreparedPdf:
+    """同步准备阶段的产物：已还原的文本页 + 待分波 OCR 的页号。
+
+    注意这里刻意不存放扫描页 PNG：整页渲染结果按「波」生成、送模型、随即释放，
+    长 PDF 的内存峰值就与总页数无关，只与每波页数有关。
+    """
+
+    page_total: int
+    scanned_pages: list[int]
+    sections: list[str]  # 按页号索引；扫描页先放文本层兜底，OCR 成功后覆盖
+    registry: SlotRegistry
+
+
+def _render_page_batch(
+    source_path: Any,
+    indices: list[int],
+    dpi: int,
+    page_total: int,
+) -> list[tuple[int, ImagePayload, str]]:
+    """同步渲染「一 波」扫描页；PyMuPDF Document 只在本工作线程内打开与关闭。"""
+    jobs: list[tuple[int, ImagePayload, str]] = []
+    document = fitz.open(str(source_path))
+    try:
+        for index in indices:
+            check_cancelled()
+            pixmap = document[index].get_pixmap(dpi=dpi, alpha=False)
+            jobs.append(
+                (
+                    index,
+                    ImagePayload(
+                        data=pixmap.tobytes("png"),
+                        mime="image/png",
+                        label=f"pdf-page-{index + 1}",
+                    ),
+                    PDF_PAGE_OCR_PROMPT_TEMPLATE.format(
+                        page_no=index + 1, page_total=page_total
+                    ),
+                )
+            )
+    finally:
+        document.close()
+    return jobs
+
+
 class PdfParser(BaseParser):
     name = "pdf"
-    extensions = {".pdf"}
+    extensions = PDF_EXTENSIONS
     description = "PDF 逐页解析：文本层本地抽取 + 表格识别，扫描页渲染后走视觉模型"
 
     async def parse(self, ctx: ParseContext, source: SourceFile) -> ParseResult:
@@ -62,14 +114,96 @@ class PdfParser(BaseParser):
             raise DependencyMissing("未安装 PyMuPDF，无法解析 PDF 文件")
 
         settings = ctx.settings
+        prepared = await run_cpu(self._prepare_pdf, ctx, source.path, settings)
+        warnings: list[str] = []
+
+        if prepared.scanned_pages:
+            # 每波最多 wave_size 页：同时驻留的整页 PNG 数与 coroutine 数都受控，
+            # 且波大小与视觉客户端的 LLM_CONCURRENCY 对齐，不会白排队。
+            wave_size = max(
+                1, min(settings.llm_concurrency, settings.pdf_ocr_wave_size)
+            )
+            ctx.logger.info(
+                "PDF 共 %s 页，其中 %s 页无文本层，改走视觉模型（每波最多 %s 页）",
+                prepared.page_total,
+                len(prepared.scanned_pages),
+                wave_size,
+            )
+            for start in range(0, len(prepared.scanned_pages), wave_size):
+                batch_indices = prepared.scanned_pages[start : start + wave_size]
+                try:
+                    jobs = await run_cpu(
+                        _render_page_batch,
+                        source.path,
+                        batch_indices,
+                        settings.pdf_render_dpi,
+                        prepared.page_total,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单波渲染失败不影响其它页
+                    for index in batch_indices:
+                        warnings.append(f"第 {index + 1} 页渲染失败：{exc}")
+                    continue
+
+                results = await asyncio.gather(
+                    *(
+                        ctx.vision.image_to_markdown(
+                            payload, prompt, max_tokens=ctx.options.max_tokens
+                        )
+                        for _index, payload, prompt in jobs
+                    ),
+                    return_exceptions=True,
+                )
+                for (index, _payload, _prompt), result in zip(jobs, results, strict=True):
+                    if isinstance(result, Exception):
+                        warnings.append(f"第 {index + 1} 页 OCR 失败：{result}")
+                    elif result.strip():
+                        prepared.sections[index] = result
+                # 释放本波 PNG；下一波开始前内存已回落
+                del jobs, results
+
+        sections = [body.strip() for body in prepared.sections if body and body.strip()]
+        markdown, described = await render_slots(
+            ctx, "\n\n".join(sections), prepared.registry, warnings
+        )
+        if markdown.strip():
+            markdown = markdown.strip() + "\n"
+        else:
+            warnings.append("PDF 中没有提取到任何内容")
+
+        assets = [slot.asset for slot in prepared.registry.slots]
+        if assets and not ctx.options.describe_images:
+            warnings.append(
+                "已关闭插图说明（describe_images=false），Markdown 中仅保留图片引用"
+            )
+
+        return ParseResult(
+            markdown=markdown,
+            parser=self.name,
+            assets=assets,
+            warnings=warnings,
+            meta={
+                "pages": prepared.page_total,
+                "scanned_pages": len(prepared.scanned_pages),
+                "text_pages": prepared.page_total - len(prepared.scanned_pages),
+                "render_dpi": settings.pdf_render_dpi,
+                "images": len(assets),
+                "described_images": described,
+            },
+        )
+
+    # ------------------------------------------------- 同步 CPU 密集准备（工作线程）
+
+    def _prepare_pdf(
+        self, ctx: ParseContext, source_path: Any, settings: Any
+    ) -> _PreparedPdf:
+        """打开 PDF 并完成所有本地解析；Document 只在本线程内使用，出线程前关闭。"""
+        check_cancelled()
         try:
-            document = fitz.open(str(source.path))
-        except Exception as exc:  # noqa: BLE001
+            document = fitz.open(str(source_path))
+        except Exception as exc:
             raise ParseFailed(f"无法打开 PDF 文件：{exc}") from exc
 
-        warnings: list[str] = []
         registry = SlotRegistry()
-
         try:
             page_total = document.page_count
             if page_total == 0:
@@ -81,87 +215,35 @@ class PdfParser(BaseParser):
                 for index, text in enumerate(page_texts)
                 if len(text) < settings.pdf_text_min_chars
             ]
-
-            ocr_pages: dict[int, str] = {}
-            if scanned_pages:
-                ctx.logger.info(
-                    "PDF 共 %s 页，其中 %s 页无文本层，改走视觉模型",
-                    page_total,
-                    len(scanned_pages),
-                )
-                results = await asyncio.gather(
-                    *(
-                        self._ocr_page(ctx, document, index, page_total)
-                        for index in scanned_pages
-                    ),
-                    return_exceptions=True,
-                )
-                for index, result in zip(scanned_pages, results):
-                    if isinstance(result, Exception):
-                        warnings.append(f"第 {index + 1} 页 OCR 失败：{result}")
-                    else:
-                        ocr_pages[index] = result
-
             scanned_set = set(scanned_pages)
-            sections: list[str] = []
+
+            sections: list[str] = [""] * page_total
             for index in range(page_total):
-                body = ocr_pages.get(index) or self._render_text_page(document[index])
-                parts = [body.strip()] if body.strip() else []
+                check_cancelled()
+                if index in scanned_set:
+                    # 只留文本层兜底：整页 PNG 留到分波阶段按需渲染（见 _render_page_batch）
+                    sections[index] = self._render_text_page(document[index]).strip()
+                    continue
+
+                parts: list[str] = []
+                body = self._render_text_page(document[index])
+                if body.strip():
+                    parts.append(body.strip())
                 # 扫描页已整页交给视觉模型还原，不再重复抽取其内嵌位图
-                if settings.pdf_extract_images and index not in scanned_set:
-                    parts.extend(self._register_page_images(ctx, document, index, registry))
-                if parts:
-                    sections.append("\n\n".join(parts))
+                if settings.pdf_extract_images:
+                    parts.extend(
+                        self._register_page_images(ctx, document, index, registry)
+                    )
+                sections[index] = "\n\n".join(parts) if parts else ""
 
-            markdown, described = await render_slots(
-                ctx, "\n\n".join(sections), registry, warnings
-            )
-            if markdown.strip():
-                markdown = markdown.strip() + "\n"
-            else:
-                warnings.append("PDF 中没有提取到任何内容")
-
-            assets = [slot.asset for slot in registry.slots]
-            if assets and not ctx.options.describe_images:
-                warnings.append(
-                    "已关闭插图说明（describe_images=false），Markdown 中仅保留图片引用"
-                )
-
-            return ParseResult(
-                markdown=markdown,
-                parser=self.name,
-                assets=assets,
-                warnings=warnings,
-                meta={
-                    "pages": page_total,
-                    "scanned_pages": len(scanned_pages),
-                    "text_pages": page_total - len(scanned_pages),
-                    "render_dpi": settings.pdf_render_dpi,
-                    "images": len(assets),
-                    "described_images": described,
-                },
+            return _PreparedPdf(
+                page_total=page_total,
+                scanned_pages=scanned_pages,
+                sections=sections,
+                registry=registry,
             )
         finally:
             document.close()
-
-    # ------------------------------------------------------------ 扫描页 OCR
-
-    async def _ocr_page(
-        self, ctx: ParseContext, document: Any, page_index: int, page_total: int
-    ) -> str:
-        page = document[page_index]
-        pixmap = page.get_pixmap(dpi=ctx.settings.pdf_render_dpi, alpha=False)
-        payload = ImagePayload(
-            data=pixmap.tobytes("png"),
-            mime="image/png",
-            label=f"pdf-page-{page_index + 1}",
-        )
-        prompt = PDF_PAGE_OCR_PROMPT_TEMPLATE.format(
-            page_no=page_index + 1, page_total=page_total
-        )
-        return await ctx.vision.image_to_markdown(
-            payload, prompt, max_tokens=ctx.options.max_tokens
-        )
 
     # ------------------------------------------------------------ 文本页还原
 

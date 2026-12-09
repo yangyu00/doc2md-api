@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -17,8 +17,12 @@ from app import __version__
 from app.api.v1 import router as api_router
 from app.config import Settings, get_settings
 from app.core.exceptions import Doc2MdError
+from app.core.limits import MAX_BATCH_FILES, MULTIPART_OVERHEAD_BYTES
 from app.core.logging import get_logger, setup_logging
+from app.core.offload import InflightLimiter, install_bounded_executor
+from app.middleware import ClientDisconnectMiddleware, UploadSizeLimitMiddleware
 from app.parsers.registry import build_registry
+from app.runtime import AppContext
 from app.services.cleanup import ArtifactCleaner
 from app.services.vision import build_vision_client
 from app.utils.files import ensure_dir
@@ -39,15 +43,12 @@ DESCRIPTION = """\
 def create_app(settings: Settings | None = None) -> FastAPI:
     resolved = settings or get_settings()
     setup_logging(resolved.log_level)
-    # StaticFiles 要求目录先存在
-    ensure_dir(resolved.artifact_dir)
+    ensure_dir(resolved.artifact_dir)  # StaticFiles 要求目录先存在
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.settings = resolved
-        app.state.vision = build_vision_client(resolved)
-        app.state.registry = build_registry(resolved)
-        app.state.started_at = time.time()
+        # asyncio.to_thread 走这个有界线程池：CPU 重活不占事件循环，也不会无限扩线程
+        cpu_executor = install_bounded_executor(resolved.cpu_workers)
 
         cleaner: ArtifactCleaner | None = None
         if resolved.cleanup_interval_seconds > 0 and resolved.keep_artifacts:
@@ -57,16 +58,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 interval_seconds=resolved.cleanup_interval_seconds,
             )
             cleaner.start()
-        app.state.cleaner = cleaner
+
+        app.state.ctx = AppContext(
+            settings=resolved,
+            vision=build_vision_client(resolved),
+            registry=build_registry(resolved),
+            inflight=InflightLimiter(
+                resolved.max_inflight, resolved.inflight_wait_seconds
+            ),
+            started_at=time.time(),
+            cleaner=cleaner,
+        )
+        ctx: AppContext = app.state.ctx
 
         logger.info(
-            "%s v%s 启动完成 | 解析器 %s 个 | 支持扩展名 %s 个 | 模型 provider=%s model=%s | 产物目录 %s",
+            "%s v%s 启动完成 | 解析器 %s 个 | 支持扩展名 %s 个 | 模型 provider=%s model=%s "
+            "| CPU 线程池 %s | 在途上限 %s | 排队 %gs | 产物目录 %s",
             resolved.app_name,
             __version__,
-            len(app.state.registry.parsers),
-            len(app.state.registry.supported_extensions()),
-            app.state.vision.name,
-            app.state.vision.model,
+            len(ctx.registry.parsers),
+            len(ctx.registry.supported_extensions()),
+            ctx.vision.name,
+            ctx.vision.model,
+            resolved.cpu_workers,
+            resolved.max_inflight,
+            resolved.inflight_wait_seconds,
             resolved.artifact_dir,
         )
         try:
@@ -74,6 +90,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             if cleaner is not None:
                 await cleaner.stop()
+            try:
+                await ctx.vision.aclose()
+            except Exception as exc:  # noqa: BLE001 - 关闭失败不应影响停机
+                logger.warning("关闭视觉客户端失败：%s", exc)
+            cpu_executor.shutdown(wait=False, cancel_futures=False)
             logger.info("服务已停止")
 
     app = FastAPI(
@@ -89,7 +110,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-Id", "X-Parser", "X-Elapsed-Ms"],
+        expose_headers=["X-Request-Id", "X-Parser", "X-Elapsed-Ms", "X-Total-Ms"],
+    )
+    app.add_middleware(ClientDisconnectMiddleware)
+    app.add_middleware(
+        UploadSizeLimitMiddleware,
+        single_limit=resolved.max_upload_bytes + MULTIPART_OVERHEAD_BYTES,
+        batch_limit=resolved.max_upload_bytes * MAX_BATCH_FILES + MULTIPART_OVERHEAD_BYTES,
     )
 
     # 产物目录对外只读暴露，markdown 里的图片引用指向这里

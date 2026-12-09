@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from app.core.offload import check_cancelled, run_cpu
 from app.parsers.base import AssetRef, ParseContext
 from app.services.captions import ImageCaptioner
 
@@ -41,8 +42,11 @@ class SlotRegistry:
         )
         return token
 
-    def __len__(self) -> int:
-        return len(self.slots)
+
+def _replace_tokens(raw: str, replacements: dict[str, str]) -> str:
+    """大文本上的正则替换也放到工作线程，避免长文档占住事件循环。"""
+    check_cancelled()
+    return TOKEN_PATTERN.sub(lambda match: replacements.get(match.group(0), ""), raw)
 
 
 async def render_slots(
@@ -69,7 +73,7 @@ async def render_slots(
 
     replacements: dict[str, str] = {}
     described = 0
-    for number, (slot, caption) in enumerate(zip(slots, captions), start=1):
+    for number, (slot, caption) in enumerate(zip(slots, captions, strict=True), start=1):
         label = f"图 {number}"
         picture = f"![{label}]({slot.asset.path})"
         if caption:
@@ -78,7 +82,5 @@ async def render_slots(
         else:
             replacements[slot.token] = picture
 
-    markdown = TOKEN_PATTERN.sub(
-        lambda match: replacements.get(match.group(0), ""), raw
-    )
+    markdown = await run_cpu(_replace_tokens, raw, replacements)
     return markdown, described

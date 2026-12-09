@@ -31,14 +31,6 @@ class SliceBox:
     right: int
     bottom: int
 
-    @property
-    def width(self) -> int:
-        return self.right - self.left
-
-    @property
-    def height(self) -> int:
-        return self.bottom - self.top
-
 
 def load_image(data: bytes) -> tuple[Image.Image, dict[str, Any]]:
     """解码图片字节，返回 (RGB 图像, 元信息)。
@@ -120,28 +112,9 @@ def plan_slices(
     return boxes
 
 
-def render_slice(image: Image.Image, box: SliceBox, fmt: str = "PNG") -> bytes:
-    """按裁剪框输出图片字节，统一 PNG，避免 jpeg 二次压缩损失文字边缘。"""
+def render_slice(image: Image.Image, box: SliceBox) -> bytes:
+    """按裁剪框输出 PNG 字节，避免 jpeg 二次压缩损失文字边缘。"""
     cropped = image.crop((box.left, box.top, box.right, box.bottom))
     buffer = io.BytesIO()
-    if fmt.upper() == "JPEG":
-        cropped.convert("RGB").save(buffer, format="JPEG", quality=92)
-    else:
-        cropped.save(buffer, format="PNG", optimize=False)
-    return buffer.getvalue()
-
-
-def downscale(image: Image.Image, max_edge: int) -> Image.Image:
-    """等比缩放到最长边不超过 max_edge；不放大。"""
-    longest = max(image.size)
-    if max_edge <= 0 or longest <= max_edge:
-        return image
-    ratio = max_edge / float(longest)
-    target = (max(1, int(image.width * ratio)), max(1, int(image.height * ratio)))
-    return image.resize(target, Image.LANCZOS)
-
-
-def to_png_bytes(image: Image.Image) -> bytes:
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG", optimize=False)
+    cropped.save(buffer, format="PNG", optimize=False)
     return buffer.getvalue()

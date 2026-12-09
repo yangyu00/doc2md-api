@@ -31,12 +31,6 @@ def safe_filename(name: str | None, fallback: str = "upload") -> str:
     return f"{stem}.{suffix}" if suffix else stem
 
 
-def safe_stem(name: str, fallback: str = "asset") -> str:
-    """取不含扩展名的安全文件名主干，用于给抽出的资源命名。"""
-    stem = Path(safe_filename(name, fallback)).stem
-    return stem or fallback
-
-
 def ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -49,8 +43,3 @@ def human_size(size: int) -> str:
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024.0
     return f"{value:.1f} GB"
-
-
-def write_text(path: Path, text: str) -> None:
-    ensure_dir(path.parent)
-    path.write_text(text, encoding="utf-8")

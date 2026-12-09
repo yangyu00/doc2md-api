@@ -12,12 +12,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shutil
 import time
 from pathlib import Path
 
 from app.core.logging import get_logger
+from app.core.offload import run_cpu
 
 logger = get_logger(__name__)
 
@@ -81,32 +83,25 @@ class ArtifactCleaner:
         self._ttl = max(0.0, ttl_seconds)
         self._interval = max(1.0, interval_seconds)
         self._task: asyncio.Task[None] | None = None
-        self._stop = asyncio.Event()
 
     def start(self) -> None:
         if self._task is None:
-            self._stop.clear()
             self._task = asyncio.create_task(self._run(), name="artifact-cleaner")
 
     async def stop(self) -> None:
         if self._task is None:
             return
-        self._stop.set()
         self._task.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await self._task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
         self._task = None
 
     async def _run(self) -> None:
-        # 启动先扫一遍，清理上次进程遗留的过期产物；之后按间隔循环
-        while not self._stop.is_set():
+        # 启动先扫一遍，清理上次进程遗留的过期产物；之后按间隔循环。
+        # 单轮异常只记日志，不能让后台协程退出。
+        while True:
             try:
-                await asyncio.to_thread(cleanup_expired, self._root, self._ttl)
-            except Exception as exc:  # noqa: BLE001 - 清理任务不能因异常退出
+                await run_cpu(cleanup_expired, self._root, self._ttl)
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("产物清理轮询异常：%s", exc)
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except asyncio.TimeoutError:
-                continue
+            await asyncio.sleep(self._interval)

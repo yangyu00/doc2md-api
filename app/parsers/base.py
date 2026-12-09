@@ -8,13 +8,17 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar
 
 from app.config import Settings
 from app.core.logging import get_logger
+from app.core.offload import check_cancelled
 from app.services.vision import VisionClient
 from app.utils.files import ensure_dir
 
@@ -77,15 +81,19 @@ class ArtifactStore:
         self.root = ensure_dir(root)
         self.url_prefix = url_prefix.rstrip("/")
         self._counter = 0
+        # 解析器可能在工作线程里落盘，文件名序号要保证线程安全
+        self._counter_lock = threading.Lock()
 
     @property
     def assets_dir(self) -> Path:
         return ensure_dir(self.root / "assets")
 
     def save_asset(self, data: bytes, suffix: str, mime: str, *, stem: str = "asset") -> AssetRef:
-        self._counter += 1
+        check_cancelled()  # 超时后不再往已清理的产物目录里写文件
         suffix = suffix if suffix.startswith(".") else f".{suffix}"
-        name = f"{stem}-{self._counter:03d}{suffix}"
+        with self._counter_lock:
+            self._counter += 1
+            name = f"{stem}-{self._counter:03d}{suffix}"
         target = self.assets_dir / name
         target.write_bytes(data)
         return AssetRef(
@@ -97,10 +105,25 @@ class ArtifactStore:
         )
 
     def save_text(self, relative_path: str, text: str) -> Path:
+        check_cancelled()
         target = self.root / relative_path
         ensure_dir(target.parent)
         target.write_text(text, encoding="utf-8")
         return target
+
+
+class _RequestLogger(logging.LoggerAdapter):
+    """固定 logger 名，用 adapter 把 request_id 加进每条日志。
+
+    之前按 request_id 取 logger，高并发下 logging 注册表只增不减；现在底层
+    logger 恒为 ``app.parsers``，request_id 只出现在消息前缀里。
+    """
+
+    def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:
+        return f"[rid={self.extra['request_id']}] {msg}", kwargs
+
+
+_PARSER_LOGGER = get_logger("app.parsers")
 
 
 @dataclass
@@ -113,20 +136,17 @@ class ParseContext:
     store: ArtifactStore
     request_id: str
 
-    @property
-    def logger(self):
-        return get_logger(f"app.parsers.{self.request_id}")
+    @cached_property
+    def logger(self) -> logging.LoggerAdapter:
+        return _RequestLogger(_PARSER_LOGGER, {"request_id": self.request_id})
 
 
 class BaseParser(ABC):
     """解析器抽象基类。"""
 
     name: str = "base"
-    extensions: ClassVar[set[str]] = set()
+    extensions: ClassVar[frozenset[str]] = frozenset()
     description: str = ""
-
-    def supports(self, extension: str) -> bool:
-        return extension.lower() in self.extensions
 
     @abstractmethod
     async def parse(self, ctx: ParseContext, source: SourceFile) -> ParseResult:

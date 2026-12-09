@@ -9,24 +9,15 @@
 
 from __future__ import annotations
 
-import os
-import sys
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
-
-os.environ["LLM_PROVIDER"] = "mock"
-
-from app.config import get_settings, reset_settings_cache  # noqa: E402
-from app.main import create_app  # noqa: E402
-from app.services.vision import ImagePayload, VisionClient  # noqa: E402
-
-SAMPLES_DIR = PROJECT_ROOT / "samples"
+from app.config import get_settings, reset_settings_cache
+from app.services.vision import ImagePayload, VisionClient
+from tests.support import SAMPLES_DIR, ensure_samples
+from tests.support import make_app as _make_app
 
 
 class CountingVision(VisionClient):
@@ -62,7 +53,10 @@ def _make_docx_with_images(path: Path, image_path: Path, times: int = 1) -> None
 
 
 def _make_pdf_with_image(path: Path, image_path: Path) -> None:
-    import fitz
+    try:
+        import pymupdf as fitz
+    except ImportError:  # pragma: no cover
+        import fitz
 
     document = fitz.open()
     page = document.new_page()
@@ -82,11 +76,7 @@ def _make_pdf_with_image(path: Path, image_path: Path) -> None:
 
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    if not (SAMPLES_DIR / "sample_image.png").exists():
-        import make_samples  # type: ignore[import-not-found]
-
-        make_samples.main()
-
+    ensure_samples("sample_image.png")
     base = tmp_path_factory.mktemp("caption-samples")
     image = SAMPLES_DIR / "sample_image.png"
     docx_one = base / "one_image.docx"
@@ -96,19 +86,6 @@ def samples(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     _make_docx_with_images(docx_two, image, times=2)
     _make_pdf_with_image(pdf, image)
     return {"image": image, "docx_one": docx_one, "docx_two": docx_two, "pdf": pdf}
-
-
-def _make_app(tmp_path: Path, **overrides):
-    reset_settings_cache()
-    settings = get_settings().model_copy(
-        update={
-            "work_dir": tmp_path,
-            "llm_provider": "mock",
-            "cleanup_interval_seconds": 0,
-            **overrides,
-        }
-    )
-    return create_app(settings), settings
 
 
 def _post(client: TestClient, path: Path, **params):
@@ -168,7 +145,7 @@ def test_duplicate_image_calls_model_once(tmp_path: Path, samples: dict[str, Pat
     vision = CountingVision()
     app, _ = _make_app(tmp_path / "dedup")
     with TestClient(app, raise_server_exceptions=False) as client:
-        app.state.vision = vision
+        app.state.ctx.vision = vision
         response = _post(client, samples["docx_two"])
 
     body = response.json()
@@ -181,7 +158,7 @@ def test_caption_failure_degrades_gracefully(tmp_path: Path, samples: dict[str, 
     vision = CountingVision(fail=True)
     app, _ = _make_app(tmp_path / "fail")
     with TestClient(app, raise_server_exceptions=False) as client:
-        app.state.vision = vision
+        app.state.ctx.vision = vision
         response = _post(client, samples["docx_one"])
 
     assert response.status_code == 200
@@ -197,7 +174,7 @@ def test_caption_disabled_by_settings(tmp_path: Path, samples: dict[str, Path]) 
     vision = CountingVision()
     app, _ = _make_app(tmp_path / "cfg-off", describe_embedded_images=False)
     with TestClient(app, raise_server_exceptions=False) as client:
-        app.state.vision = vision
+        app.state.ctx.vision = vision
         response = _post(client, samples["docx_one"])
 
     body = response.json()

@@ -12,6 +12,8 @@ from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.offload import default_cpu_workers
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -33,6 +35,16 @@ class Settings(BaseSettings):
     max_upload_mb: float = 50.0
     request_timeout: float = 600.0
     log_level: str = "INFO"
+    # CPU 密集解析步骤（图片解码/切片、docx / pdf 本地解析、文件读写）的线程池上限。
+    # 默认 min(4, CPU 核数)；调小可进一步压低高并发时的 CPU / 内存峰值。
+    cpu_workers: int = Field(default_factory=default_cpu_workers, ge=1, le=64)
+    # 同时在处理的「转换单元」上限。单文件请求算 1 个，batch 里每个文件各算 1 个。
+    # 这是进程级总闸：CPU_WORKERS 管线程、LLM_CONCURRENCY 管模型，此值管在途请求堆积。
+    max_inflight: int = Field(default=8, ge=1, le=512)
+    # 槽位占满时允许排队等待的秒数；0 表示不排队，立即返回 429。
+    inflight_wait_seconds: float = Field(default=30.0, ge=0.0, le=600.0)
+    # 同时运行的 LibreOffice 子进程数（.doc / .rtf / .odt 转换）；每个进程内存开销较大。
+    lo_concurrency: int = Field(default=2, ge=1, le=16)
 
     # ---------- 多模态大模型 ----------
     llm_provider: str = "openai"
@@ -53,6 +65,9 @@ class Settings(BaseSettings):
     pdf_render_dpi: int = 200
     pdf_text_min_chars: int = 30
     pdf_extract_images: bool = True
+    # 扫描页 OCR 分波大小：每波最多同时驻留这么多张整页 PNG，避免长 PDF 一次性渲染占满内存。
+    # 实际每波取 min(LLM_CONCURRENCY, PDF_OCR_WAVE_SIZE)。
+    pdf_ocr_wave_size: int = Field(default=4, ge=1, le=32)
 
     # ---------- 文档内嵌图片 ----------
     # 是否把 docx / pdf 里的内嵌图片抽到产物目录
@@ -95,9 +110,7 @@ class Settings(BaseSettings):
         ``/chat/completions``，避免 SDK 再拼接时丢失 ``/v1``。
         """
         url = (value or "").strip().rstrip("/")
-        if url.endswith("/chat/completions"):
-            url = url[: -len("/chat/completions")]
-        return url
+        return url.removesuffix("/chat/completions")
 
     @field_validator("log_level")
     @classmethod

@@ -1,55 +1,21 @@
 """接口层自动化测试。
 
-默认使用 mock 视觉模型，不依赖外部大模型服务即可完整跑通。
+默认使用 mock 视觉模型（见 tests/conftest.py），不依赖外部模型即可跑通。
 运行：cd doc2md-api && pytest -q
 """
 
 from __future__ import annotations
 
-import os
-import sys
-from pathlib import Path
-
 import pytest
 from fastapi.testclient import TestClient
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
-
-os.environ["LLM_PROVIDER"] = "mock"
-
-from app.config import get_settings, reset_settings_cache  # noqa: E402
-from app.main import create_app  # noqa: E402
-
-SAMPLES_DIR = PROJECT_ROOT / "samples"
-
-
-def _ensure_samples() -> None:
-    """样例文件不存在时现场生成，保证测试自包含。"""
-    required = [
-        "sample_image.png",
-        "sample_long_image.png",
-        "sample_document.docx",
-        "sample_text.pdf",
-        "sample_scanned.pdf",
-    ]
-    if all((SAMPLES_DIR / name).exists() for name in required):
-        return
-    import make_samples  # type: ignore[import-not-found]
-
-    make_samples.main()
+from tests.support import SAMPLES_DIR, ensure_samples, make_app
 
 
 @pytest.fixture(scope="module")
 def client(tmp_path_factory: pytest.TempPathFactory) -> TestClient:
-    _ensure_samples()
-    work_dir = tmp_path_factory.mktemp("doc2md-artifacts")
-
-    reset_settings_cache()
-    settings = get_settings().model_copy(update={"work_dir": work_dir, "llm_provider": "mock"})
-    app = create_app(settings)
-
+    ensure_samples()
+    app, _settings = make_app(tmp_path_factory.mktemp("doc2md-artifacts"))
     with TestClient(app, raise_server_exceptions=False) as test_client:
         yield test_client
 

@@ -14,6 +14,7 @@ import hashlib
 import re
 from collections.abc import Callable, Sequence
 
+from app.core.offload import check_cancelled, run_cpu
 from app.services.prompts import DOCUMENT_IMAGE_CAPTION_PROMPT
 from app.services.vision import ImagePayload, VisionClient
 
@@ -27,6 +28,12 @@ _MAX_CAPTION_CHARS = 120
 
 def _digest(data: bytes) -> str:
     return hashlib.sha1(data).hexdigest()
+
+
+def _digest_items(items: Sequence[tuple[bytes, str, str]]) -> list[str]:
+    """一次性算完所有图片的 sha1，避免大图字节在事件循环里做哈希。"""
+    check_cancelled()
+    return [_digest(data) for data, _mime, _label in items]
 
 
 def clean_caption(text: str) -> str:
@@ -57,16 +64,6 @@ class ImageCaptioner:
         self._prompt = prompt
         self._warn = warn or (lambda _message: None)
         self._cache: dict[str, str] = {}
-        self._calls = 0
-
-    @property
-    def enabled(self) -> bool:
-        return self._enabled
-
-    @property
-    def calls(self) -> int:
-        """实际发起的模型调用次数（去重后的图片数）。"""
-        return self._calls
 
     async def describe_many(
         self, items: Sequence[tuple[bytes, str, str]]
@@ -78,28 +75,27 @@ class ImageCaptioner:
         if not self._enabled or not items:
             return ["" for _ in items]
 
+        digests = await run_cpu(_digest_items, items)
         pending: dict[str, tuple[bytes, str, str]] = {}
-        for data, mime, label in items:
-            key = _digest(data)
+        for key, (data, mime, label) in zip(digests, items, strict=True):
             if key in self._cache or key in pending:
                 continue
             pending[key] = (data, mime, label)
 
         if pending:
             keys = list(pending)
-            self._calls += len(keys)
             results = await asyncio.gather(
                 *(self._describe_one(pending[key]) for key in keys),
                 return_exceptions=True,
             )
-            for key, result in zip(keys, results):
+            for key, result in zip(keys, results, strict=True):
                 if isinstance(result, BaseException):
                     self._warn(f"插图说明生成失败：{result}")
                     self._cache[key] = ""
                 else:
                     self._cache[key] = result
 
-        return [self._cache.get(_digest(data), "") for data, _mime, _label in items]
+        return [self._cache.get(key, "") for key in digests]
 
     async def _describe_one(self, item: tuple[bytes, str, str]) -> str:
         data, mime, label = item
